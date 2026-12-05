@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { createNextSender, nextOffer, offersOf } from '../src/next-actions.mjs'
+import { chatAddressOf, createNextSender, nextOffer, offersOf } from '../src/next-actions.mjs'
 import { isBotHome, readWorkspaces } from '../src/orca-cli.mjs'
 import { buildModel } from '../src/model.mjs'
 import { renderBody } from '../src/render.mjs'
 import { createChatReplyReader, lastReply } from '../src/claude-sessions.mjs'
+import { createChatReader, lastReplyOf } from '../src/chat-reply.mjs'
 import { mkdir, utimes, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { makeHome } from './helpers.mjs'
@@ -67,15 +68,42 @@ test('a chat’s question and permission are shown too, without the rest of the 
   assert.equal(launchRead, false)
 })
 
-test('pressing a chat’s card sends nothing and says to answer in the chat', async () => {
+test('pressing a chat’s next step sends its prompt to the chat with agent send, once', async () => {
   const offer = nextOffer(home([chat()]))
+  assert.equal(chatAddressOf(offer.paneKey), 'orca_session_id:24cd4041-94bf-4a5a-bdfc-78bfbe41bcf9')
+  assert.equal(chatAddressOf('tab:leaf'), null)
   const calls = []
-  const send = createNextSender({ readOffers: async () => [offer], run: async (args) => { calls.push(args); return { result: { terminals: [] } } } })
-  assert.deepEqual(await send({ offer: offer.id, index: 0 }), { sent: false, reason: 'chat' })
-  assert.deepEqual(calls, [])
+  const send = createNextSender({ readOffers: async () => [offer], run: async (args) => { calls.push(args); return { ok: true, result: { status: 'accepted', receipt: {} } } } })
+  assert.deepEqual(await send({ offer: offer.id, index: 0 }), { sent: true })
+  assert.deepEqual(calls, [['agent', 'send', '--id', 'orca_session_id:24cd4041-94bf-4a5a-bdfc-78bfbe41bcf9', '--text', '仕様を書いてください', '--json']])
+  assert.deepEqual(await send({ offer: offer.id, index: 0 }), { sent: false, reason: 'stale' }, 'a second press sends nothing')
+  assert.equal(calls.length, 1)
 })
 
-test('the panel shows a bot’s page with its tasks and its cards to read, and marks bots among the others', async () => {
+test('a chat’s question is answered in the chat, and an Orca without agent send says so', async () => {
+  const question = { ...nextOffer(home([chat()])), kind: 'question', id: 'q' }
+  const calls = []
+  const ask = createNextSender({ readOffers: async () => [question], run: async (args) => { calls.push(args); return {} } })
+  assert.deepEqual(await ask({ offer: 'q', index: 0 }), { sent: false, reason: 'chat' })
+  assert.deepEqual(calls, [])
+
+  const offer = nextOffer(home([chat()]))
+  const old = Object.assign(new Error('Unknown command: agent send'), { orcaCode: 'invalid_argument' })
+  const older = createNextSender({ readOffers: async () => [offer], run: async () => { throw old } })
+  assert.deepEqual(await older({ offer: offer.id, index: 0 }), { sent: false, reason: 'chat' })
+  // Refused before sending: the card can be pressed again.
+  let fail = true
+  const flaky = createNextSender({ readOffers: async () => [offer], run: async () => { if (fail) throw Object.assign(new Error('busy'), { orcaCode: 'agent_unknown' }); return { result: { status: 'accepted' } } } })
+  await assert.rejects(flaky({ offer: offer.id, index: 0 }))
+  fail = false
+  assert.deepEqual(await flaky({ offer: offer.id, index: 0 }), { sent: true })
+  // Maybe sent: a second press could send it twice, so it is not offered again.
+  const lost = createNextSender({ readOffers: async () => [offer], run: async () => { throw Object.assign(new Error('timeout'), { orcaCode: 'runtime_timeout' }) } })
+  await assert.rejects(lost({ offer: offer.id, index: 0 }))
+  assert.deepEqual(await lost({ offer: offer.id, index: 0 }), { sent: false, reason: 'stale' })
+})
+
+test('the panel shows a bot’s page with its tasks and its cards to press, and marks bots among the others', async () => {
   const worktrees = [
     home([chat()]),
     { path: '/Users/me/.orca/bots/security-check', displayName: 'Security check', isActive: false, agents: [chat({ state: 'working' })] }
@@ -91,9 +119,8 @@ test('the panel shows a bot’s page with its tasks and its cards to read, and m
   const html = renderBody(buildModel(active, sessions, agents, offers))
   assert.ok(html.includes('<h1>Compass<span class="bot">bot</span></h1>'))
   assert.ok(html.includes('1 / 2'))
-  assert.ok(html.includes('<div class="action shown"><span class="label">仕様を書く</span>'))
-  assert.ok(!html.includes('data-next='), 'a chat’s card has nothing to press')
-  assert.ok(html.includes('class="chat-note"'))
+  assert.ok(html.includes('data-next=') && html.includes('<span class="label">仕様を書く</span>'), 'a chat’s next step is pressed')
+  assert.ok(html.includes('チャットにメッセージとして送ります'))
   assert.ok(html.includes('Security check<span class="bot">bot</span>'))
 })
 
@@ -146,7 +173,44 @@ test('a chat’s whole reply is found among its folder’s transcripts by the st
   let asked = 0
   await offersOf([off], { readReply: async () => { asked += 1; return whole } })
   assert.equal(asked, 0)
-  const [offer] = await offersOf([home([chat({ lastAssistantMessage: start })])], { readReply: async (path, start) => (path === BOT && start ? whole : null) })
+  const [offer] = await offersOf([home([chat({ lastAssistantMessage: start })])], {
+    readReply: async ({ path, said, address, agent }) => (path === BOT && said === start && address === 'orca_session_id:24cd4041-94bf-4a5a-bdfc-78bfbe41bcf9' && agent === 'claude' ? whole : null)
+  })
   assert.equal(offer.chat, true)
   assert.deepEqual(offer.suggestions.map((s) => s.label), ['A'])
+})
+
+const entry = (role, text) => ({ kind: 'message', role, text })
+
+test('agent read gives a chat’s whole last reply, and nothing once anything follows it', () => {
+  assert.equal(lastReplyOf([{ kind: 'tool', name: 'Bash', state: 'completed' }, entry('assistant', 'done')]), 'done')
+  assert.equal(lastReplyOf([entry('assistant', 'done'), entry('user', '次へ')]), null)
+  assert.equal(lastReplyOf([entry('assistant', 'done'), { kind: 'tool', name: 'Bash', state: 'running' }]), null)
+  assert.equal(lastReplyOf([]), null)
+  assert.equal(lastReplyOf(undefined), null)
+})
+
+test('a chat is read with agent read, and an Orca without it reads Claude’s transcripts as before', async () => {
+  const whole = block([{ label: 'A', prompt: 'a' }])
+  const address = 'orca_session_id:24cd4041-94bf-4a5a-bdfc-78bfbe41bcf9'
+  const calls = []
+  const fallbacks = []
+  const fallback = async (path, said) => { fallbacks.push([path, said]); return 'from transcript' }
+  const read = createChatReader({ run: async (args) => { calls.push(args); return { ok: true, result: { state: 'done', entries: [entry('assistant', whole)] } } }, fallback })
+  assert.equal(await read({ path: BOT, said: 'done', address, agent: 'codex' }), whole, 'a Codex chat too')
+  assert.deepEqual(calls[0], ['agent', 'read', '--id', address, '--limit', '3', '--json'])
+  assert.deepEqual(fallbacks, [])
+
+  const working = createChatReader({ run: async () => ({ result: { state: 'working', entries: [entry('assistant', whole)] } }), fallback })
+  assert.equal(await working({ path: BOT, said: 'done', address, agent: 'claude' }), null, 'a turn still running')
+
+  let asked = 0
+  const old = createChatReader({ run: async () => { asked += 1; throw Object.assign(new Error('Unknown command: agent read'), { orcaCode: 'invalid_argument' }) }, fallback })
+  assert.equal(await old({ path: BOT, said: 'done', address, agent: 'claude' }), 'from transcript')
+  assert.equal(await old({ path: BOT, said: 'done', address, agent: 'claude' }), 'from transcript')
+  assert.equal(asked, 1, 'an Orca without agent read is not asked again')
+  assert.equal(await old({ path: BOT, said: 'done', address, agent: 'codex' }), null, 'only Claude has transcripts to search')
+
+  const failing = createChatReader({ run: async () => { throw Object.assign(new Error('gone'), { orcaCode: 'agent_unknown' }) }, fallback })
+  assert.equal(await failing({ path: BOT, said: 'done', address, agent: 'claude' }), 'from transcript')
 })
